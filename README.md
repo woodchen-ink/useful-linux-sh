@@ -72,6 +72,7 @@ sudo ./optimize_sysctl.sh
 - 🛡️ **SYN Cookie 防护** - 防止 SYN Flood 攻击
 - 🚀 **BBR + fq** - 配合 BBR 拥塞控制的最佳队列调度
 - 📁 **文件描述符** - 提升系统最大文件描述符数
+- 🐳 **containerd 句柄上限 (可选)** - 检测到 containerd 2.x 默认软上限 1024 时，询问后写入 `containerd.service.d/99-uls-nofile.conf` (`LimitNOFILE=1048576`)；只 daemon-reload，不自动重启 containerd 或重建容器，脚本会给出后续手动步骤
 
 **使用特点：**
 - 先检测、后操作，展示当前值与推荐值对比

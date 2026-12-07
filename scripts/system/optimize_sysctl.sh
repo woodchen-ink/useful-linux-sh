@@ -32,6 +32,106 @@ print_separator() {
     echo -e "${CYAN}────────────────────────────────────────────────────${NC}"
 }
 
+# ============================================================
+# containerd 句柄上限检测 (可选步骤, 不属于 sysctl)
+# ============================================================
+# 背景: containerd 2.x 的 systemd 配置删掉了 LimitNOFILE=infinity,
+# 改用系统默认的 1024 (软) / 524288 (硬); 容器进程继承软上限 1024,
+# 不会自己提升软上限的程序 (如 Rust 程序) 连接一多就报 Too many open files。
+# 这是每进程的 rlimit, fs.file-max 等 sysctl 参数管不到。
+# 修复方式: 给 containerd 加 systemd 覆盖配置; 只写配置 + daemon-reload,
+# 不自动重启 containerd, 也不重建容器 (由用户自行安排)。
+
+CONTAINERD_NOFILE_MIN=65536
+CONTAINERD_NOFILE_TARGET=1048576
+CONTAINERD_DROPIN_DIR="/etc/systemd/system/containerd.service.d"
+CONTAINERD_DROPIN_FILE="${CONTAINERD_DROPIN_DIR}/99-uls-nofile.conf"
+
+# 读取 containerd 服务的句柄软上限 (输出数字或 infinity, 读不到输出空)
+get_containerd_nofile_soft() {
+    local value
+    value=$(systemctl show containerd -p LimitNOFILESoft --value 2>/dev/null || true)
+    # 老版本 systemd 没有 LimitNOFILESoft, 退回读 LimitNOFILE
+    if [ -z "$value" ]; then
+        value=$(systemctl show containerd -p LimitNOFILE --value 2>/dev/null || true)
+    fi
+    echo "$value"
+}
+
+check_containerd_nofile() {
+    # 没有 systemd 或没装 containerd 时静默跳过
+    command -v systemctl > /dev/null 2>&1 || return 0
+    systemctl list-unit-files containerd.service 2>/dev/null | grep -q '^containerd\.service' || return 0
+
+    echo
+    print_separator
+    echo
+    log_info "检测 containerd 的文件句柄上限 (影响 Docker 容器内进程)..."
+
+    local soft
+    soft=$(get_containerd_nofile_soft)
+
+    if [ -z "$soft" ]; then
+        log_warn "无法读取 containerd 的 LimitNOFILE, 跳过此项"
+        return 0
+    fi
+
+    if [ "$soft" = "infinity" ] || { [[ "$soft" =~ ^[0-9]+$ ]] && [ "$soft" -ge "$CONTAINERD_NOFILE_MIN" ]; }; then
+        echo -e "  ${GREEN}[OK]${NC} containerd 句柄软上限: ${soft}"
+        return 0
+    fi
+
+    local containerd_ver
+    containerd_ver=$(containerd --version 2>/dev/null | awk '{print $3}' || true)
+
+    echo -e "  ${YELLOW}[需优化]${NC} containerd 句柄软上限: ${soft} (版本: ${containerd_ver:-未知})"
+    echo
+    echo -e "${YELLOW}说明:${NC}"
+    echo -e "  - containerd 2.x 不再放开句柄上限, 容器内进程默认只有 ${soft} 个句柄"
+    echo -e "  - 不会自己提升软上限的程序 (如 Rust 程序) 连接多时会报 Too many open files"
+    echo -e "  - 将写入 ${CONTAINERD_DROPIN_FILE}: LimitNOFILE=${CONTAINERD_NOFILE_TARGET}"
+    echo -e "  - 只写配置并 daemon-reload, ${BOLD}不会${NC}自动重启 containerd 或重建容器"
+    echo
+
+    local confirm_nofile
+    read -p "是否写入 containerd 句柄上限配置? (y/N): " confirm_nofile
+    if [[ ! $confirm_nofile =~ ^[Yy] ]]; then
+        log_info "已跳过 containerd 句柄上限配置"
+        return 0
+    fi
+
+    mkdir -p "$CONTAINERD_DROPIN_DIR"
+    {
+        echo "# ULS: 提升 containerd 及其容器的文件句柄上限"
+        echo "# 生成时间: $(date '+%Y-%m-%d %H:%M:%S')"
+        echo "# 删除此文件后执行 systemctl daemon-reload 并重启 containerd 即可还原"
+        echo "[Service]"
+        echo "LimitNOFILE=${CONTAINERD_NOFILE_TARGET}"
+    } > "$CONTAINERD_DROPIN_FILE"
+    log_info "已写入 ${CONTAINERD_DROPIN_FILE}"
+
+    if ! systemctl daemon-reload; then
+        log_error "systemctl daemon-reload 失败, 请手动检查"
+        return 0
+    fi
+
+    soft=$(get_containerd_nofile_soft)
+    if [ "$soft" = "$CONTAINERD_NOFILE_TARGET" ] || [ "$soft" = "infinity" ]; then
+        log_success "containerd 服务配置已更新 (LimitNOFILE=${soft})"
+    else
+        log_warn "配置已写入, 但 systemd 读到的值为 ${soft}, 可能有其他覆盖配置, 请检查: systemctl cat containerd"
+    fi
+
+    echo
+    echo -e "${YELLOW}还需手动完成以下两步才会生效:${NC}"
+    echo -e "  1. 重启 containerd (已运行的容器由 shim 托管, 一般不会中断):"
+    echo -e "     ${CYAN}sudo systemctl restart containerd${NC}"
+    echo -e "  2. 重建需要的容器, 新容器才会拿到新上限, 例如:"
+    echo -e "     ${CYAN}docker compose up -d --force-recreate${NC}  或  ${CYAN}docker service update --force <服务名>${NC}"
+    echo -e "  验证: ${CYAN}docker exec <容器> sh -c 'ulimit -Sn; ulimit -Hn'${NC}"
+    echo -e "  还原: ${CYAN}sudo rm ${CONTAINERD_DROPIN_FILE} && sudo systemctl daemon-reload && sudo systemctl restart containerd${NC}"
+}
+
 # 获取当前参数值（如果存在）
 get_current_value() {
     local key="$1"
@@ -137,6 +237,7 @@ log_info "检测完成: 共 ${total} 项参数, ${GREEN}${optimal} 项已最优$
 if [ ${need_optimize} -eq 0 ]; then
     echo
     log_success "所有参数已处于最优状态，无需修改!"
+    check_containerd_nofile
     exit 0
 fi
 
@@ -168,7 +269,8 @@ echo
 read -p "是否执行优化? (y/N): " confirm
 
 if [[ ! $confirm =~ ^[Yy] ]]; then
-    log_info "已取消操作"
+    log_info "已取消 sysctl 参数优化"
+    check_containerd_nofile
     exit 0
 fi
 
@@ -273,4 +375,6 @@ fi
 echo
 echo -e "${CYAN}还原方法:${NC}"
 echo -e "  sudo rm ${CONF_FILE} && sudo cp ${BACKUP_FILE} /etc/sysctl.conf && sudo sysctl --system"
+
+check_containerd_nofile
 echo
